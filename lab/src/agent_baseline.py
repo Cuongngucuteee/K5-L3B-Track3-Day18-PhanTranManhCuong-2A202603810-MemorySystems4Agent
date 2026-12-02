@@ -4,8 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from config import LabConfig, load_config
-from memory_store import estimate_tokens
-from model_provider import build_chat_model
+from memory_store import answer_from_facts, estimate_tokens, extract_profile_updates
 
 
 @dataclass
@@ -16,7 +15,7 @@ class SessionState:
 
 
 class BaselineAgent:
-    """TODO CP2: implement Agent A.
+    """Agent A: short-term memory isolated to one thread.
 
     Requirements:
     - Within-session memory only
@@ -35,7 +34,7 @@ class BaselineAgent:
         self.langchain_agent = None
 
     def reply(self, user_id: str, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP2: return the agent response and token accounting.
+        """Return the agent response and token accounting.
 
         Pseudocode:
         - If a live agent exists, call the live path.
@@ -46,15 +45,18 @@ class BaselineAgent:
         - có thể thêm key khác, ví dụ `"prompt_tokens"`, `"mode"`
         """
 
-        raise NotImplementedError
+        if self.langchain_agent is not None and not self.force_offline:
+            # Core lab mặc định chạy offline; live mode là phần mở rộng riêng.
+            result = self.langchain_agent.invoke({"messages": [{"role": "user", "content": message}]}, config={"configurable": {"thread_id": thread_id}})
+            response = str(result.get("response", result.get("output", ""))) if isinstance(result, dict) else str(result)
+            return {"response": response, "mode": "live"}
+        return self._reply_offline(thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
-        # TODO CP2: return cumulative agent token count for one thread.
-        raise NotImplementedError
+        return self.sessions.get(thread_id, SessionState()).token_usage
 
     def prompt_token_usage(self, thread_id: str) -> int:
-        # TODO CP2: estimate how much prompt context this baseline kept processing.
-        raise NotImplementedError
+        return self.sessions.get(thread_id, SessionState()).prompt_tokens_processed
 
     def compaction_count(self, thread_id: str) -> int:
         # Baseline has no compact memory.
@@ -65,7 +67,7 @@ class BaselineAgent:
         return 0
 
     def _reply_offline(self, thread_id: str, message: str) -> dict[str, Any]:
-        """TODO CP2: implement a simple offline behavior.
+        """Answer deterministically from this thread's user-message history.
 
         Suggested behavior:
         - Store the new user message in the session
@@ -74,7 +76,27 @@ class BaselineAgent:
         - Never remember facts across different thread ids
         """
 
-        raise NotImplementedError
+        session = self.sessions.setdefault(thread_id, SessionState())
+        session.messages.append({"role": "user", "content": message})
+
+        user_history = "\n".join(
+            item["content"] for item in session.messages if item["role"] == "user"
+        )
+        facts = extract_profile_updates(user_history)
+        response = answer_from_facts(message, facts)
+
+        # Baseline keeps the full thread and processes it again on every turn.
+        session.prompt_tokens_processed += sum(
+            estimate_tokens(item["role"]) + estimate_tokens(item["content"])
+            for item in session.messages
+        )
+        session.messages.append({"role": "assistant", "content": response})
+        session.token_usage += estimate_tokens(message) + estimate_tokens(response)
+        return {
+            "response": response,
+            "prompt_tokens": session.prompt_tokens_processed,
+            "mode": "offline",
+        }
 
     def _maybe_build_langchain_agent(self):
         """TUỲ CHỌN (bonus live mode) — bỏ qua được nếu chỉ làm offline.
@@ -84,4 +106,6 @@ class BaselineAgent:
         Use `build_chat_model(self.config.model)` so the baseline can run with any supported provider.
         """
 
-        raise NotImplementedError
+        # Live mode is optional in this lab. Core execution remains deterministic
+        # and does not initialize providers or require credentials.
+        return None
